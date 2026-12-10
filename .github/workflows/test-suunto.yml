@@ -1,0 +1,25 @@
+name: Test Suunto Connection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install suuntool
+        run: go install github.com/tajchert/suuntool@latest
+
+      - name: Verify installation
+        run: suuntool --help
