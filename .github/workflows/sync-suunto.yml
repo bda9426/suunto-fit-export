@@ -1,0 +1,492 @@
+name: Sync Suunto FIT Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Maximum missing workouts to import (0 = all)"
+        required: true
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suunto-fit-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install suuntool
+        run: |
+          go install github.com/tajchert/suuntool@v0.10.0
+          go version -m "$(command -v suuntool)"
+
+      - name: Authenticate with Suunto
+        env:
+          SUUNTO_EMAIL: ${{ secrets.SUUNTO_EMAIL }}
+          SUUNTO_PASSWORD: ${{ secrets.SUUNTO_PASSWORD }}
+        run: |
+          umask 077
+
+          printf '%s\n' "$SUUNTO_PASSWORD" |
+            suuntool login \
+              --email "$SUUNTO_EMAIL" \
+              --password-stdin \
+              --quiet \
+              > /dev/null 2>&1
+
+          test -s ~/.config/suuntool/session.json
+          echo "Suunto authentication: PASS"
+
+      - name: Retrieve Suunto workout inventory
+        run: |
+          umask 077
+          mkdir -p inventory exports
+
+          suuntool workouts count --format json \
+            > inventory/count.json
+
+          suuntool workouts list --stream --limit 0 \
+            > inventory/workouts.ndjson
+
+          echo "Suunto inventory retrieved"
+
+      - name: Synchronize missing FIT files
+        env:
+          UPLOAD_URL: ${{ secrets.UPLOAD_URL }}
+          UPLOAD_SECRET: ${{ secrets.UPLOAD_SECRET }}
+          BATCH_SIZE: ${{ inputs.batch_size }}
+        run: |
+          python3 -u <<'PY'
+          import os
+          import re
+          import json
+          import base64
+          import hashlib
+          import time
+          import subprocess
+          import urllib.request
+          import urllib.error
+          from pathlib import Path
+
+          started = time.monotonic()
+
+          def send_request(payload, label):
+              payload = {
+                  **payload,
+                  "secret": os.environ["UPLOAD_SECRET"]
+              }
+
+              body = json.dumps(payload).encode("utf-8")
+
+              for attempt in range(1, 4):
+                  print(f"{label}: attempt {attempt}/3")
+
+                  request = urllib.request.Request(
+                      os.environ["UPLOAD_URL"],
+                      data=body,
+                      headers={
+                          "Content-Type": "application/json",
+                          "Connection": "close"
+                      },
+                      method="POST"
+                  )
+
+                  try:
+                      with urllib.request.urlopen(
+                          request, timeout=60
+                      ) as response:
+                          result = json.loads(response.read())
+
+                      if result.get("ok") is not True:
+                          raise RuntimeError(
+                              f"{label}: service rejected request"
+                          )
+
+                      return result
+
+                  except urllib.error.HTTPError as error:
+                      print(f"HTTP error: {error.code}")
+
+                      if error.code not in (
+                          429, 500, 502, 503, 504
+                      ):
+                          raise RuntimeError(
+                              f"{label}: HTTP {error.code}"
+                          )
+
+                  except (
+                      TimeoutError,
+                      urllib.error.URLError,
+                      ConnectionError
+                  ) as error:
+                      print(
+                          f"Network error: "
+                          f"{type(error).__name__}"
+                      )
+
+                  if attempt < 3:
+                      time.sleep(attempt * 10)
+
+              raise RuntimeError(
+                  f"{label}: all attempts failed"
+              )
+
+          def get_archive():
+              result = send_request(
+                  {"action": "list"},
+                  "Archive inventory"
+              )
+
+              if result.get("status") != "listed":
+                  raise RuntimeError(
+                      "Unexpected archive inventory status"
+                  )
+
+              files = result["files"]
+              names = [file["filename"] for file in files]
+
+              if len(names) != len(set(names)):
+                  raise RuntimeError(
+                      "Duplicate archive filenames detected"
+                  )
+
+              if result["count"] != len(files):
+                  raise RuntimeError(
+                      "Archive count mismatch"
+                  )
+
+              if result["totalBytes"] != sum(
+                  file["bytes"] for file in files
+              ):
+                  raise RuntimeError(
+                      "Archive size mismatch"
+                  )
+
+              return {
+                  file["filename"]: file["bytes"]
+                  for file in files
+              }
+
+          def download_fit(key, path):
+              for attempt in range(1, 4):
+                  print(
+                      f"FIT download: attempt {attempt}/3"
+                  )
+
+                  path.unlink(missing_ok=True)
+
+                  try:
+                      subprocess.run(
+                          [
+                              "suuntool",
+                              "workouts",
+                              "fit",
+                              key,
+                              "-o",
+                              str(path)
+                          ],
+                          check=True,
+                          timeout=120,
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL
+                      )
+
+                      content = path.read_bytes()
+
+                      if (
+                          len(content) < 14
+                          or content[8:12] != b".FIT"
+                      ):
+                          raise RuntimeError(
+                              "Invalid FIT signature"
+                          )
+
+                      return content
+
+                  except (
+                      subprocess.SubprocessError,
+                      OSError,
+                      RuntimeError
+                  ) as error:
+                      print(
+                          f"Download failed: "
+                          f"{type(error).__name__}"
+                      )
+
+                  if attempt < 3:
+                      time.sleep(attempt * 10)
+
+              raise RuntimeError(
+                  "FIT download failed after 3 attempts"
+              )
+
+          batch_size = int(
+              os.environ.get("BATCH_SIZE") or "3"
+          )
+
+          if batch_size < 0:
+              raise RuntimeError(
+                  "Batch size cannot be negative"
+              )
+
+          count_data = json.loads(
+              Path("inventory/count.json").read_text()
+          )
+
+          workouts = [
+              json.loads(line)
+              for line in Path(
+                  "inventory/workouts.ndjson"
+              ).read_text().splitlines()
+              if line.strip()
+          ]
+
+          keys = []
+
+          for workout in workouts:
+              key = workout.get("key")
+
+              if not isinstance(key, str) or not re.fullmatch(
+                  r"[a-zA-Z0-9_-]+", key
+              ):
+                  raise RuntimeError(
+                      "Invalid or missing workout identifier"
+                  )
+
+              keys.append(key)
+
+          if len(keys) != len(set(keys)):
+              raise RuntimeError(
+                  "Duplicate Suunto workout identifiers"
+              )
+
+          expected_count = int(count_data["totalCount"])
+
+          if len(keys) != expected_count:
+              raise RuntimeError(
+                  "Suunto inventory count mismatch"
+              )
+
+          expected_names = {
+              f"{key}.fit" for key in keys
+          }
+
+          archive_before = get_archive()
+
+          missing = [
+              key for key in keys
+              if f"{key}.fit" not in archive_before
+          ]
+
+          existing = (
+              expected_names & set(archive_before)
+          )
+
+          selected = (
+              missing
+              if batch_size == 0
+              else missing[:batch_size]
+          )
+
+          print()
+          print("=== SYNCHRONIZATION PLAN ===")
+          print(f"Suunto workouts: {len(keys)}")
+          print(f"Already archived: {len(existing)}")
+          print(f"Missing workouts: {len(missing)}")
+          print(f"Selected for transfer: {len(selected)}")
+          print(f"Batch size: {batch_size}")
+
+          uploaded = 0
+          duplicates = 0
+          transferred_bytes = 0
+          failures = []
+          verified_sizes = {}
+
+          for index, key in enumerate(selected, start=1):
+              filename = f"{key}.fit"
+              path = Path("exports") / filename
+
+              print()
+              print(
+                  f"=== WORKOUT {index}/{len(selected)} ==="
+              )
+              print(f"Filename: {filename}")
+
+              try:
+                  content = download_fit(key, path)
+
+                  print(f"FIT bytes: {len(content)}")
+                  print(
+                      f"SHA-256: "
+                      f"{hashlib.sha256(content).hexdigest()}"
+                  )
+
+                  result = send_request({
+                      "action": "upload",
+                      "filename": filename,
+                      "content": base64.b64encode(
+                          content
+                      ).decode("ascii")
+                  }, "FIT upload")
+
+                  status = result.get("status")
+
+                  if result.get("filename") != filename:
+                      raise RuntimeError(
+                          "Returned filename mismatch"
+                      )
+
+                  if status == "uploaded":
+                      if result.get("bytes") != len(content):
+                          raise RuntimeError(
+                              "Upload size mismatch"
+                          )
+
+                      uploaded += 1
+                      transferred_bytes += len(content)
+
+                  elif status == "duplicate":
+                      duplicates += 1
+
+                  else:
+                      raise RuntimeError(
+                          "Unexpected upload status"
+                      )
+
+                  verified_sizes[filename] = len(content)
+
+                  print(f"Upload status: {status}")
+
+              except Exception as error:
+                  failures.append(filename)
+
+                  print(
+                      f"::warning::Transfer failed for "
+                      f"{filename}: {type(error).__name__}"
+                  )
+
+              finally:
+                  path.unlink(missing_ok=True)
+
+              time.sleep(2)
+
+          archive_after = get_archive()
+
+          for filename, expected_size in verified_sizes.items():
+              if archive_after.get(filename) != expected_size:
+                  failures.append(filename)
+
+                  print(
+                      f"::warning::Archive size verification "
+                      f"failed for {filename}"
+                  )
+
+          for filename, size in archive_before.items():
+              if archive_after.get(filename) != size:
+                  failures.append(filename)
+
+                  print(
+                      f"::warning::Previously archived file "
+                      f"missing or changed: {filename}"
+                  )
+
+          archived = expected_names & set(archive_after)
+          remaining = expected_names - set(archive_after)
+          extra = set(archive_after) - expected_names
+
+          for key in selected:
+              filename = f"{key}.fit"
+
+              if filename not in archive_after:
+                  failures.append(filename)
+
+          failures = sorted(set(failures))
+
+          elapsed = time.monotonic() - started
+
+          summary = [
+              "=== SYNCHRONIZATION SUMMARY ===",
+              f"Total Suunto workouts: {len(keys)}",
+              f"Previously archived: {len(existing)}",
+              f"Selected for transfer: {len(selected)}",
+              f"New FIT files uploaded: {uploaded}",
+              f"Duplicate uploads avoided: {duplicates}",
+              f"Failed transfers or checks: {len(failures)}",
+              f"Archived Suunto workouts: {len(archived)}",
+              f"Remaining workouts: {len(remaining)}",
+              f"Extra archive files: {len(extra)}",
+              f"New bytes uploaded: {transferred_bytes}",
+              f"Total archive bytes: {sum(archive_after.values())}",
+              f"Synchronization time: {elapsed:.1f} seconds"
+          ]
+
+          print()
+          print("\n".join(summary))
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as report:
+              report.write("## Suunto FIT synchronization\n\n")
+
+              for line in summary[1:]:
+                  report.write(f"- {line}\n")
+
+          if failures:
+              raise RuntimeError(
+                  "Synchronization completed with failures"
+              )
+
+          if batch_size == 0 and remaining:
+              raise RuntimeError(
+                  "Full synchronization incomplete"
+              )
+
+          if remaining:
+              print("=== BATCH SYNCHRONIZATION PASSED ===")
+          else:
+              print("=== FULL ARCHIVE SYNCHRONIZATION PASSED ===")
+          PY
+
+      - name: Clean up session and temporary files
+        if: always()
+        run: |
+          SESSION_FILE="$HOME/.config/suuntool/session.json"
+
+          if command -v suuntool >/dev/null 2>&1 && [ -f "$SESSION_FILE" ]; then
+            if LOGOUT_OUTPUT=$(suuntool logout 2>&1); then
+              if printf '%s' "$LOGOUT_OUTPUT" | grep -qi "warning"; then
+                echo "::warning::Server-side logout could not be confirmed."
+              else
+                echo "Suunto logout: PASS"
+              fi
+            else
+              echo "::warning::Suunto logout failed."
+            fi
+
+            unset LOGOUT_OUTPUT
+          fi
+
+          rm -f "$SESSION_FILE"
+          rm -rf inventory exports
+
+          test ! -e "$SESSION_FILE"
+          test ! -e inventory
+          test ! -e exports
+
+          echo "Local session cleanup: PASS"
+          echo "Temporary file cleanup: PASS"
