@@ -19,7 +19,10 @@ jobs:
           cache: false
 
       - name: Install suuntool
-        run: go install github.com/tajchert/suuntool@latest
+        run: |
+          go install github.com/tajchert/suuntool@latest
+          echo "=== INSTALLED SUUNTOOL VERSION ==="
+          go version -m "$(command -v suuntool)"
 
       - name: Authenticate with Suunto
         env:
