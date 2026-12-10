@@ -1,12 +1,15 @@
 name: Sync Suunto FIT Archive
 
 on:
+  schedule:
+    - cron: "30 1,7,13,19 * * *"
+
   workflow_dispatch:
     inputs:
       batch_size:
         description: "Maximum missing workouts to import (0 = all)"
         required: true
-        default: "3"
+        default: "0"
         type: string
 
 permissions:
@@ -67,7 +70,8 @@ jobs:
         env:
           UPLOAD_URL: ${{ secrets.UPLOAD_URL }}
           UPLOAD_SECRET: ${{ secrets.UPLOAD_SECRET }}
-          BATCH_SIZE: ${{ inputs.batch_size }}
+          BATCH_SIZE: ${{ inputs.batch_size || '0' }}
+          TRIGGER_TYPE: ${{ github.event_name }}
         run: |
           python3 -u <<'PY'
           import os
@@ -234,7 +238,11 @@ jobs:
               )
 
           batch_size = int(
-              os.environ.get("BATCH_SIZE") or "3"
+              os.environ.get("BATCH_SIZE") or "0"
+          )
+
+          trigger_type = os.environ.get(
+              "TRIGGER_TYPE", "unknown"
           )
 
           if batch_size < 0:
@@ -303,6 +311,7 @@ jobs:
 
           print()
           print("=== SYNCHRONIZATION PLAN ===")
+          print(f"Trigger: {trigger_type}")
           print(f"Suunto workouts: {len(keys)}")
           print(f"Already archived: {len(existing)}")
           print(f"Missing workouts: {len(missing)}")
@@ -419,6 +428,8 @@ jobs:
 
           summary = [
               "=== SYNCHRONIZATION SUMMARY ===",
+              f"Trigger: {trigger_type}",
+              f"Batch size: {batch_size}",
               f"Total Suunto workouts: {len(keys)}",
               f"Previously archived: {len(existing)}",
               f"Selected for transfer: {len(selected)}",
