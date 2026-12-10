@@ -33,16 +33,54 @@ jobs:
           mkdir -p exports
           suuntool workouts fit adu6nbamluttsak3 -o exports/2026-12-07-running.fit
           test -s exports/2026-12-07-running.fit
-          ls -lh exports/
           sha256sum exports/*.fit
 
-      - name: Upload FIT artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: suunto-fit-test
-          path: exports/*.fit
-          retention-days: 1
-          if-no-files-found: error
+      - name: Upload FIT file to Google Drive
+        env:
+          UPLOAD_URL: ${{ secrets.UPLOAD_URL }}
+          UPLOAD_SECRET: ${{ secrets.UPLOAD_SECRET }}
+        run: |
+          python3 <<'PY'
+          import os
+          import json
+          import base64
+          import urllib.request
+          from pathlib import Path
+
+          for file in Path("exports").glob("*.fit"):
+              content = file.read_bytes()
+
+              payload = json.dumps({
+                  "secret": os.environ["UPLOAD_SECRET"],
+                  "filename": file.name,
+                  "content": base64.b64encode(content).decode("ascii")
+              }).encode("utf-8")
+
+              request = urllib.request.Request(
+                  os.environ["UPLOAD_URL"],
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
+
+              with urllib.request.urlopen(request, timeout=90) as response:
+                  result = json.loads(response.read())
+
+              if not result.get("ok"):
+                  raise RuntimeError("Upload rejected")
+
+              if result.get("status") not in ("uploaded", "duplicate"):
+                  raise RuntimeError("Unexpected upload status")
+
+              print(f"File: {file.name}")
+              print(f"Status: {result['status']}")
+              print(f"Local file size: {len(content)} bytes")
+
+              if result["status"] == "uploaded":
+                  if result.get("bytes") != len(content):
+                      raise RuntimeError("File size mismatch")
+                  print("Upload size verification: PASS")
+          PY
 
       - name: Clean up session
         if: always()
