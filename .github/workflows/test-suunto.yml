@@ -29,10 +29,21 @@ jobs:
           SUUNTO_EMAIL: ${{ secrets.SUUNTO_EMAIL }}
           SUUNTO_PASSWORD: ${{ secrets.SUUNTO_PASSWORD }}
         run: |
-          printf '%s\n' "$SUUNTO_PASSWORD" | suuntool login --email "$SUUNTO_EMAIL" --password-stdin
+          umask 077
+
+          printf '%s\n' "$SUUNTO_PASSWORD" |
+            suuntool login \
+              --email "$SUUNTO_EMAIL" \
+              --password-stdin \
+              --quiet \
+              > /dev/null 2>&1
+
+          test -s ~/.config/suuntool/session.json
+          echo "Suunto authentication: PASS"
 
       - name: Download FIT file
         run: |
+          umask 077
           mkdir -p exports
           suuntool workouts fit adu6nbamluttsak3 -o exports/2026-12-07-running.fit
           test -s exports/2026-12-07-running.fit
@@ -145,6 +156,29 @@ jobs:
           print("=== ALL TESTS PASSED ===")
           PY
 
-      - name: Clean up session
+      - name: Clean up session and temporary files
         if: always()
-        run: rm -f ~/.config/suuntool/session.json
+        run: |
+          SESSION_FILE="$HOME/.config/suuntool/session.json"
+
+          if command -v suuntool >/dev/null 2>&1 && [ -f "$SESSION_FILE" ]; then
+            if LOGOUT_OUTPUT=$(suuntool logout 2>&1); then
+              if printf '%s' "$LOGOUT_OUTPUT" | grep -qi "warning"; then
+                echo "::warning::Server-side logout could not be confirmed."
+              else
+                echo "Suunto logout: PASS"
+              fi
+            else
+              echo "::warning::Suunto logout failed."
+            fi
+            unset LOGOUT_OUTPUT
+          fi
+
+          rm -f "$SESSION_FILE"
+          rm -rf exports
+
+          test ! -e "$SESSION_FILE"
+          test ! -e exports
+
+          echo "Local session cleanup: PASS"
+          echo "Temporary file cleanup: PASS"
