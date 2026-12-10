@@ -21,5 +21,16 @@ jobs:
       - name: Install suuntool
         run: go install github.com/tajchert/suuntool@latest
 
-      - name: Verify installation
-        run: suuntool --help
+      - name: Authenticate with Suunto
+        env:
+          SUUNTO_EMAIL: ${{ secrets.SUUNTO_EMAIL }}
+          SUUNTO_PASSWORD: ${{ secrets.SUUNTO_PASSWORD }}
+        run: |
+          printf '%s\n' "$SUUNTO_PASSWORD" | suuntool login --email "$SUUNTO_EMAIL" --password-stdin
+
+      - name: Retrieve recent workouts
+        run: suuntool workouts list --limit 5 --format pretty
+
+      - name: Clean up session
+        if: always()
+        run: rm -f ~/.config/suuntool/session.json
