@@ -1,0 +1,128 @@
+name: Inventory Suunto Workouts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install suuntool
+        run: |
+          go install github.com/tajchert/suuntool@v0.10.0
+          go version -m "$(command -v suuntool)"
+
+      - name: Authenticate with Suunto
+        env:
+          SUUNTO_EMAIL: ${{ secrets.SUUNTO_EMAIL }}
+          SUUNTO_PASSWORD: ${{ secrets.SUUNTO_PASSWORD }}
+        run: |
+          umask 077
+
+          printf '%s\n' "$SUUNTO_PASSWORD" |
+            suuntool login \
+              --email "$SUUNTO_EMAIL" \
+              --password-stdin \
+              --quiet \
+              > /dev/null 2>&1
+
+          test -s ~/.config/suuntool/session.json
+          echo "Suunto authentication: PASS"
+
+      - name: Retrieve workout inventory
+        run: |
+          umask 077
+          mkdir -p inventory
+
+          suuntool workouts count --format json \
+            > inventory/count.json
+
+          suuntool workouts list --stream --limit 0 \
+            > inventory/workouts.ndjson
+
+          echo "Workout inventory retrieved"
+
+      - name: Analyze workout inventory
+        run: |
+          python3 -u <<'PY'
+          import json
+          from pathlib import Path
+
+          count_data = json.loads(
+              Path("inventory/count.json").read_text()
+          )
+
+          workouts = [
+              json.loads(line)
+              for line in
+              Path("inventory/workouts.ndjson").read_text().splitlines()
+              if line.strip()
+          ]
+
+          keys = [
+              str(w["key"])
+              for w in workouts
+              if w.get("key")
+          ]
+
+          unique_keys = set(keys)
+
+          print("=== SUUNTO WORKOUT INVENTORY ===")
+          print("Server-reported workout count:")
+          print(json.dumps(count_data, indent=2))
+          print()
+          print(f"Workout records retrieved: {len(workouts)}")
+          print(f"Unique workout identifiers: {len(unique_keys)}")
+          print(f"Duplicate identifiers: {len(keys) - len(unique_keys)}")
+          print(f"Missing identifiers: {len(workouts) - len(keys)}")
+
+          if not workouts:
+              raise RuntimeError("No workouts retrieved")
+
+          if len(keys) != len(workouts):
+              raise RuntimeError("Missing workout identifiers")
+
+          if len(unique_keys) != len(keys):
+              raise RuntimeError("Duplicate workout identifiers")
+
+          print()
+          print("=== INVENTORY VALIDATION PASSED ===")
+          PY
+
+      - name: Clean up session and temporary files
+        if: always()
+        run: |
+          SESSION_FILE="$HOME/.config/suuntool/session.json"
+
+          if command -v suuntool >/dev/null 2>&1 && [ -f "$SESSION_FILE" ]; then
+            if LOGOUT_OUTPUT=$(suuntool logout 2>&1); then
+              if printf '%s' "$LOGOUT_OUTPUT" | grep -qi "warning"; then
+                echo "::warning::Server-side logout could not be confirmed."
+              else
+                echo "Suunto logout: PASS"
+              fi
+            else
+              echo "::warning::Suunto logout failed."
+            fi
+            unset LOGOUT_OUTPUT
+          fi
+
+          rm -f "$SESSION_FILE"
+          rm -rf inventory
+
+          test ! -e "$SESSION_FILE"
+          test ! -e inventory
+
+          echo "Local session cleanup: PASS"
+          echo "Temporary file cleanup: PASS"
