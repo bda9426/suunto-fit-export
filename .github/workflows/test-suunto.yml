@@ -82,6 +82,35 @@ jobs:
                   print("Upload size verification: PASS")
           PY
 
+      - name: Test unauthorized request rejection
+        env:
+          UPLOAD_URL: ${{ secrets.UPLOAD_URL }}
+        run: |
+          python3 <<'PY'
+          import os
+          import json
+          import urllib.request
+
+          for test_name, payload in [
+              ("Incorrect secret", {"secret": "invalid-test-secret"}),
+              ("Missing secret", {})
+          ]:
+              request = urllib.request.Request(
+                  os.environ["UPLOAD_URL"],
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
+
+              with urllib.request.urlopen(request, timeout=90) as response:
+                  result = json.loads(response.read())
+
+              if result.get("ok") is not False or result.get("error") != "Unauthorized":
+                  raise RuntimeError(f"Security test failed: {test_name}")
+
+              print(f"{test_name}: PASS")
+          PY
+
       - name: Clean up session
         if: always()
         run: rm -f ~/.config/suuntool/session.json
