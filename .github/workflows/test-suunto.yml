@@ -28,8 +28,21 @@ jobs:
         run: |
           printf '%s\n' "$SUUNTO_PASSWORD" | suuntool login --email "$SUUNTO_EMAIL" --password-stdin
 
-      - name: Retrieve recent workouts
-        run: suuntool workouts list --limit 5 --format pretty
+      - name: Download FIT file
+        run: |
+          mkdir -p exports
+          suuntool workouts fit adu6nbamluttsak3 -o exports/2026-12-07-running.fit
+          test -s exports/2026-12-07-running.fit
+          ls -lh exports/
+          sha256sum exports/*.fit
+
+      - name: Upload FIT artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: suunto-fit-test
+          path: exports/*.fit
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Clean up session
         if: always()
