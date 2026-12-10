@@ -1,0 +1,157 @@
+name: Test Archive Inventory
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Test archive inventory and authentication
+        env:
+          UPLOAD_URL: ${{ secrets.UPLOAD_URL }}
+          UPLOAD_SECRET: ${{ secrets.UPLOAD_SECRET }}
+        run: |
+          python3 -u <<'PY'
+          import os
+          import json
+          import time
+          import urllib.request
+          import urllib.error
+
+          def send_request(payload, label):
+              body = json.dumps(payload).encode("utf-8")
+
+              for attempt in range(1, 4):
+                  print(f"{label}: attempt {attempt}/3")
+
+                  request = urllib.request.Request(
+                      os.environ["UPLOAD_URL"],
+                      data=body,
+                      headers={
+                          "Content-Type": "application/json",
+                          "Connection": "close"
+                      },
+                      method="POST"
+                  )
+
+                  try:
+                      with urllib.request.urlopen(
+                          request, timeout=30
+                      ) as response:
+                          return json.loads(response.read())
+
+                  except urllib.error.HTTPError as error:
+                      print(f"HTTP error: {error.code}")
+                      if error.code not in (429, 500, 502, 503, 504):
+                          raise RuntimeError(f"{label}: HTTP {error.code}")
+
+                  except (TimeoutError, urllib.error.URLError,
+                          ConnectionError) as error:
+                      print(f"Network error: {type(error).__name__}")
+
+                  if attempt < 3:
+                      time.sleep(attempt * 10)
+
+              raise RuntimeError(f"{label}: all attempts failed")
+
+          print("=== ARCHIVE INVENTORY TEST ===")
+
+          result = send_request({
+              "secret": os.environ["UPLOAD_SECRET"],
+              "action": "list"
+          }, "Archive inventory")
+
+          if result.get("ok") is not True:
+              raise RuntimeError("Archive inventory request rejected")
+
+          if result.get("status") != "listed":
+              raise RuntimeError("Unexpected inventory status")
+
+          files = result["files"]
+          names = [file["filename"] for file in files]
+          total_bytes = sum(file["bytes"] for file in files)
+
+          print(f"Archived FIT files: {len(files)}")
+          print(f"Unique filenames: {len(set(names))}")
+          print(f"Total archive bytes: {total_bytes}")
+
+          for file in files:
+              print(f"{file['filename']}: {file['bytes']} bytes")
+
+          if result["count"] != len(files):
+              raise RuntimeError("Archive count mismatch")
+
+          if result["totalBytes"] != total_bytes:
+              raise RuntimeError("Archive size mismatch")
+
+          if len(names) != len(set(names)):
+              raise RuntimeError("Duplicate archive filenames")
+
+          print("Archive inventory: PASS")
+
+          expected_name = "adu6nbamluttsak3.fit"
+          expected_size = 64965
+
+          if expected_name not in names:
+              raise RuntimeError("Migrated FIT file not found")
+
+          migrated = next(
+              file for file in files
+              if file["filename"] == expected_name
+          )
+
+          if migrated["bytes"] != expected_size:
+              raise RuntimeError("Migrated file size mismatch")
+
+          if "2026-12-07-running.fit" in names:
+              raise RuntimeError("Old test filename still exists")
+
+          print("Migrated FIT file: PASS")
+          print("File size verification: PASS")
+          print("Duplicate prevention check: PASS")
+
+          print()
+          print("=== AUTHENTICATION TESTS ===")
+
+          tests = [
+              ("Incorrect secret", {
+                  "action": "list",
+                  "secret": "invalid-test-secret"
+              }),
+              ("Missing secret", {
+                  "action": "list"
+              })
+          ]
+
+          for label, payload in tests:
+              result = send_request(payload, label)
+
+              if result.get("ok") is not False:
+                  raise RuntimeError(f"{label}: rejection failed")
+
+              if result.get("error") != "Unauthorized":
+                  raise RuntimeError(f"{label}: unexpected response")
+
+              print(f"{label}: PASS")
+
+          result = send_request({
+              "secret": os.environ["UPLOAD_SECRET"],
+              "action": "invalid-test-action"
+          }, "Invalid action")
+
+          if result.get("ok") is not False:
+              raise RuntimeError("Invalid action accepted")
+
+          if result.get("error") != "Invalid action":
+              raise RuntimeError("Unexpected action rejection")
+
+          print("Invalid action: PASS")
+          print()
+          print("=== ALL ARCHIVE TESTS PASSED ===")
+          PY
