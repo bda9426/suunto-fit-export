@@ -20,7 +20,7 @@ jobs:
 
       - name: Install suuntool
         run: |
-          go install github.com/tajchert/suuntool@latest
+          go install github.com/tajchert/suuntool@v0.10.0
           echo "=== INSTALLED SUUNTOOL VERSION ==="
           go version -m "$(command -v suuntool)"
 
